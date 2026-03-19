@@ -1,0 +1,58 @@
+---
+- name: "Detect drivers of active physical NICs"
+  ansible.builtin.shell: |
+    for iface in /sys/class/net/*/; do
+      iface=$(basename "$iface")
+      case "$iface" in *.*) continue ;; esac
+      bus=$(ethtool -i "$iface" 2>/dev/null | awk '/^bus-info:/{print $2}')
+      case "$bus" in 0000:*) ;; *) continue ;; esac
+      [ "$(cat /sys/class/net/$iface/operstate 2>/dev/null)" != "up" ] && continue
+      ethtool -i "$iface" 2>/dev/null | awk '/^driver:/{print $2}'
+    done | sort -u
+  register: _nic_drivers
+  changed_when: false
+
+- name: "Apply network sysctl tuning"
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    sysctl_set: true
+    state: present
+    reload: true
+  loop:
+    - { key: "net.ipv4.tcp_slow_start_after_idle", value: "{{ net_tuning_tcp_slow_start_after_idle }}" }
+    - { key: "net.ipv4.tcp_fastopen", value: "{{ net_tuning_tcp_fastopen }}" }
+    # rps_sock_flow_entries is set dynamically in the script (NUM_CPUS * flows_per_cpu)
+
+- name: "Apply busy_poll for supported NIC drivers"
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    sysctl_set: true
+    state: present
+    reload: true
+  loop:
+    - { key: "net.core.busy_poll", value: "{{ net_tuning_busy_poll }}" }
+    - { key: "net.core.busy_read", value: "{{ net_tuning_busy_read }}" }
+  when: _nic_drivers.stdout_lines | intersect(net_tuning_busy_poll_drivers) | length > 0
+
+- name: "Deploy net-tuning script"
+  ansible.builtin.template:
+    src: net-tuning.sh.j2
+    dest: /usr/local/bin/net-tuning.sh
+    mode: "0755"
+  notify: Restart net-tuning
+
+- name: "Deploy net-tuning systemd service"
+  ansible.builtin.template:
+    src: net-tuning.service.j2
+    dest: /etc/systemd/system/net-tuning.service
+    mode: "0644"
+  notify: Restart net-tuning
+
+- name: "Enable and start net-tuning service"
+  ansible.builtin.systemd:
+    name: net-tuning
+    enabled: true
+    daemon_reload: true
+    state: started

@@ -1,0 +1,6 @@
+---
+- name: "Restart net-tuning"
+  ansible.builtin.systemd:
+    name: net-tuning
+    state: restarted
+    daemon_reload: true

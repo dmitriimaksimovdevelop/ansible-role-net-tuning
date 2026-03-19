@@ -1,0 +1,25 @@
+---
+# RPS/RFS — computed dynamically in the script based on CPU count and RX queues
+# rps_sock_flow_entries = num_cpus * 4096 (global hash table, scales with CPU count)
+# rps_flow_cnt per queue = rps_sock_flow_entries / num_rx_queues
+net_tuning_flows_per_cpu: 4096
+
+# Ring buffer — scales with CPU count: min(base * num_cpus, max_hw)
+# Avoids over-buffering on small servers and under-buffering on large ones
+net_tuning_ring_buffer_base: 128
+
+# sysctl
+net_tuning_tcp_slow_start_after_idle: 0
+net_tuning_tcp_fastopen: 3
+
+# busy_poll (only applied for supported NIC drivers)
+net_tuning_busy_poll: 50
+net_tuning_busy_read: 50
+net_tuning_busy_poll_drivers:
+  - igb
+  - ixgbe
+  - i40e
+  - ice
+  - bnxt_en
+  - mlx5_core
+  - ena

@@ -1,0 +1,30 @@
+---
+galaxy_info:
+  role_name: net_tuning
+  author: baikal
+  description: Dynamic network performance tuning for Linux servers (RPS/RFS/XPS/ring buffers/NIC queues/sysctl/busy_poll)
+  license: MIT
+  min_ansible_version: "2.10"
+
+  platforms:
+    - name: Ubuntu
+      versions:
+        - focal
+        - jammy
+        - noble
+    - name: Debian
+      versions:
+        - bullseye
+        - bookworm
+
+  galaxy_tags:
+    - networking
+    - performance
+    - tuning
+    - rps
+    - rfs
+    - xps
+    - sysctl
+    - linux
+
+dependencies: []
