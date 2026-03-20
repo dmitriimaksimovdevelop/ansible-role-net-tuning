@@ -1,18 +1,38 @@
 ---
 # RPS/RFS — computed dynamically in the script based on CPU count and RX queues
-# rps_sock_flow_entries = num_cpus * 4096 (global hash table, scales with CPU count)
+# rps_sock_flow_entries = num_cpus * flows_per_cpu (global hash table)
 # rps_flow_cnt per queue = rps_sock_flow_entries / num_rx_queues
 net_tuning_flows_per_cpu: 4096
 
+# RSS/RPS threshold: if HW queues >= this → RSS sufficient (no software RPS)
+# Below this → enable software RPS to distribute across all CPUs
+net_tuning_rss_queue_threshold: 16
+
+# NIC queues cap (too many queues = IRQ storm + ring discards)
+net_tuning_max_queues: 32
+
 # Ring buffer — scales with CPU count: min(base * num_cpus, max_hw)
-# Avoids over-buffering on small servers and under-buffering on large ones
 net_tuning_ring_buffer_base: 128
 
-# sysctl
+# conntrack — dynamic: nf_conntrack_max = max(524288, num_cpus * conntrack_per_cpu)
+# hashsize = nf_conntrack_max / 4 (kernel recommended bucket ratio)
+net_tuning_conntrack_per_cpu: 32768
+
+# conntrack timeouts (seconds) — aggressive for highload
+net_tuning_conntrack_tcp_established: 600
+net_tuning_conntrack_tcp_time_wait: 30
+net_tuning_conntrack_tcp_close_wait: 10
+net_tuning_conntrack_tcp_fin_wait: 30
+net_tuning_conntrack_tcp_close: 10
+net_tuning_conntrack_udp: 30
+net_tuning_conntrack_udp_stream: 60
+
+# sysctl — TCP tuning
 net_tuning_tcp_slow_start_after_idle: 0
 net_tuning_tcp_fastopen: 3
+net_tuning_tcp_tw_reuse: 1
 
-# busy_poll (only applied for supported NIC drivers)
+# busy_poll (only for NIC drivers that support NAPI busy polling)
 net_tuning_busy_poll: 50
 net_tuning_busy_read: 50
 net_tuning_busy_poll_drivers:

@@ -12,6 +12,39 @@
   register: _nic_drivers
   changed_when: false
 
+- name: "Calculate conntrack_max from CPU count (min 524288)"
+  ansible.builtin.set_fact:
+    _conntrack_max: "{{ [524288, ansible_processor | length // 3 * net_tuning_conntrack_per_cpu] | max }}"
+    _conntrack_hashsize: "{{ [131072, ansible_processor | length // 3 * net_tuning_conntrack_per_cpu // 4] | max }}"
+
+- name: "Apply conntrack sysctl (BEFORE NIC changes)"
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    sysctl_set: true
+    state: present
+    reload: true
+  loop:
+    - { key: "net.netfilter.nf_conntrack_max", value: "{{ _conntrack_max }}" }
+    - { key: "net.netfilter.nf_conntrack_tcp_timeout_established", value: "{{ net_tuning_conntrack_tcp_established }}" }
+    - { key: "net.netfilter.nf_conntrack_tcp_timeout_time_wait", value: "{{ net_tuning_conntrack_tcp_time_wait }}" }
+    - { key: "net.netfilter.nf_conntrack_tcp_timeout_close_wait", value: "{{ net_tuning_conntrack_tcp_close_wait }}" }
+    - { key: "net.netfilter.nf_conntrack_tcp_timeout_fin_wait", value: "{{ net_tuning_conntrack_tcp_fin_wait }}" }
+    - { key: "net.netfilter.nf_conntrack_tcp_timeout_close", value: "{{ net_tuning_conntrack_tcp_close }}" }
+    - { key: "net.netfilter.nf_conntrack_udp_timeout", value: "{{ net_tuning_conntrack_udp }}" }
+    - { key: "net.netfilter.nf_conntrack_udp_timeout_stream", value: "{{ net_tuning_conntrack_udp_stream }}" }
+
+- name: "Set conntrack hashsize"
+  ansible.builtin.shell: |
+    echo {{ _conntrack_hashsize }} > /sys/module/nf_conntrack/parameters/hashsize
+  changed_when: true
+
+- name: "Persist conntrack hashsize across reboots"
+  ansible.builtin.copy:
+    content: "options nf_conntrack hashsize={{ _conntrack_hashsize }}\n"
+    dest: /etc/modprobe.d/nf_conntrack.conf
+    mode: "0644"
+
 - name: "Apply network sysctl tuning"
   ansible.posix.sysctl:
     name: "{{ item.key }}"
@@ -22,7 +55,8 @@
   loop:
     - { key: "net.ipv4.tcp_slow_start_after_idle", value: "{{ net_tuning_tcp_slow_start_after_idle }}" }
     - { key: "net.ipv4.tcp_fastopen", value: "{{ net_tuning_tcp_fastopen }}" }
-    # rps_sock_flow_entries is set dynamically in the script (NUM_CPUS * flows_per_cpu)
+    - { key: "net.ipv4.tcp_tw_reuse", value: "{{ net_tuning_tcp_tw_reuse }}" }
+    # rps_sock_flow_entries and netdev_budget set dynamically in the script
 
 - name: "Apply busy_poll for supported NIC drivers"
   ansible.posix.sysctl:

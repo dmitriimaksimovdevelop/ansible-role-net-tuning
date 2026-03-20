@@ -1,27 +1,55 @@
 # Ansible Role: net_tuning
 
-Dynamic network performance tuning for Linux servers. Automatically configures RPS, RFS, XPS, ring buffers, NIC queues, and sysctl based on hardware detection.
+Dynamic network performance tuning for Linux servers. Automatically configures RSS/RPS, RFS, XPS, ring buffers, NIC queues, conntrack, and sysctl based on hardware detection.
 
 ## What it does
 
-All parameters are computed dynamically from CPU count, NIC driver, and hardware capabilities:
+All parameters are computed dynamically from CPU count, NIC speed, queue count, and driver capabilities:
 
 | Feature | Formula | Effect |
 |---|---|---|
-| **RPS** | all CPUs bitmask | Distributes RX packet processing across all CPUs |
+| **RSS/RPS** | Smart mode selection (see below) | Distributes RX packet processing |
 | **RFS** | `CPU * flows_per_cpu / num_queues` | Steers packets to the CPU running the application |
 | **XPS** | groups (few queues) or 1:1 (many queues) | Distributes TX across CPUs |
-| **NIC queues** | `min(max_hw, nproc)` | Maximizes hardware RSS queues |
-| **Ring buffers** | `min(base * nproc, max_hw)` | Reduces packet drops during bursts |
+| **NIC queues** | `min(max_hw, nproc, 32)` | Optimizes hardware RSS queues |
+| **Ring buffers** | `min(128 * nproc, max_hw)` | Reduces packet drops during bursts |
+| **conntrack** | `max(524288, nproc * 32768)` | Dynamic connection tracking table |
+| **netdev_budget** | `clamp(nproc * 64, 300, 4096)` | Scales softirq processing capacity |
 | **busy_poll** | only supported drivers | Reduces socket read latency |
-| **sysctl** | static values | tcp_fastopen, tcp_slow_start_after_idle |
+| **sysctl** | tcp_fastopen, tcp_tw_reuse, etc. | TCP stack tuning |
+
+## Smart RSS/RPS mode selection
+
+The role automatically chooses the optimal packet steering mode based on hardware:
+
+```
+if HW_queues >= 16:
+    → RSS mode (hardware distribution sufficient)
+elif max_pps_per_queue > 200K (10Gbps+ NICs):
+    → RPS mode (CPU bottleneck risk)
+elif CPU/queue ratio > 8:1:
+    → RPS mode (significant IRQ imbalance)
+else:
+    → RSS mode (low PPS, RPS overhead not justified)
+```
+
+This avoids unnecessary IPI overhead on servers where RSS handles distribution well enough (e.g., 1Gbps NICs with adequate queue counts), while enabling RPS where it's truly needed (few queues on many-CPU servers, or 10Gbps+ NICs).
 
 ## Interface detection
 
 Only configures **physical PCI NICs that are UP**:
 - Verifies PCI bus via `ethtool -i` (bus-info starts with `0000:`)
 - Skips: VLANs, USB-ethernet (BMC/IPMI), virtual interfaces, DOWN ports
+- ntuple disabled to prevent CFA flow table exhaustion on Broadcom NICs
 - busy_poll enabled only for drivers that support NAPI busy polling
+
+## Conntrack tuning
+
+Dynamic connection tracking table sizing prevents `nf_conntrack: table full` under load:
+- `nf_conntrack_max` = max(524288, nproc * 32768)
+- `hashsize` = nf_conntrack_max / 4
+- Aggressive timeouts for highload (established=600s, time_wait=30s, close_wait=10s)
+- Applied **before** NIC changes to prevent overflow during interface reset
 
 ## Supported NIC drivers
 
@@ -48,20 +76,37 @@ Only configures **physical PCI NICs that are UP**:
 
 ```yaml
 # RPS/RFS flow table sizing
-net_tuning_flows_per_cpu: 4096  # rps_sock_flow_entries = nproc * this value
+net_tuning_flows_per_cpu: 4096
+
+# RSS/RPS threshold: HW queues >= this → RSS sufficient
+net_tuning_rss_queue_threshold: 16
+
+# NIC queues cap (prevents IRQ storm on high-queue NICs)
+net_tuning_max_queues: 32
 
 # Ring buffer sizing
-net_tuning_ring_buffer_base: 128  # ring_size = nproc * this value (capped at HW max)
+net_tuning_ring_buffer_base: 128
 
-# TCP sysctl
+# Conntrack sizing
+net_tuning_conntrack_per_cpu: 32768
+
+# Conntrack timeouts (seconds)
+net_tuning_conntrack_tcp_established: 600
+net_tuning_conntrack_tcp_time_wait: 30
+net_tuning_conntrack_tcp_close_wait: 10
+net_tuning_conntrack_tcp_fin_wait: 30
+net_tuning_conntrack_tcp_close: 10
+net_tuning_conntrack_udp: 30
+net_tuning_conntrack_udp_stream: 60
+
+# TCP tuning
 net_tuning_tcp_slow_start_after_idle: 0
 net_tuning_tcp_fastopen: 3
+net_tuning_tcp_tw_reuse: 1
 
 # busy_poll (microseconds, only for supported drivers)
 net_tuning_busy_poll: 50
 net_tuning_busy_read: 50
-
-# Drivers that support NAPI busy polling
 net_tuning_busy_poll_drivers:
   - igb
   - ixgbe
@@ -84,15 +129,19 @@ net_tuning_busy_poll_drivers:
 ## Example results
 
 ```
-8 CPU server (tg3):     rps=ff, rfs=16384/q, ring=1024, busy_poll=skip
-20 CPU server (r8169):  rps=fffff, rfs=131072/q, ring=256(max), busy_poll=skip
-32 CPU server (igb):    rps=ffffffff, rfs=65536/q, ring=4096, busy_poll=50
-96 CPU server (bnxt_en): rps=96-bit, rfs=8192/q, ring=2047, busy_poll=50, queues=74
+8 CPU, tg3, 1Gbps, 2q:        RSS mode, budget=512, conntrack=524K
+8 CPU, igb, 1Gbps, 8q:        RSS mode, budget=512, conntrack=524K, busy_poll=50
+20 CPU, r8169, 1Gbps, 1q:     RSS mode, budget=1280, conntrack=655K
+32 CPU, igb, 1Gbps, 2q:       RPS mode (ratio 16:1), budget=2048, conntrack=1M
+96 CPU, bnxt_en, 1Gbps, 32q:  RSS mode, budget=4096, conntrack=3.1M
+96 CPU, bnxt_en, 10Gbps, 24q: RSS mode, budget=4096, conntrack=3.1M
 ```
 
 ## Persistence
 
-Settings are applied via a systemd oneshot service that runs on every boot. Sysctl values are persisted to `/etc/sysctl.d/`.
+- NIC settings (RPS/RFS/XPS/queues/ring buffers) applied via systemd oneshot service on every boot
+- Sysctl values persisted to `/etc/sysctl.d/`
+- Conntrack hashsize persisted to `/etc/modprobe.d/nf_conntrack.conf`
 
 ## License
 

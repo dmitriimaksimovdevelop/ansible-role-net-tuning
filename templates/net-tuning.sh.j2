@@ -1,24 +1,37 @@
 #!/bin/bash
 # Managed by Ansible — do not edit manually
-# Configures RPS/RFS/XPS/ring buffers/NIC queues on boot
+# Dynamic network tuning: RSS/RPS/XPS/ring buffers/NIC queues/netdev_budget
 #
-# Order matters:
-#   1. NIC queues (ethtool -L) — changes queue count, resets interface
-#   2. Ring buffers (ethtool -G) — per-queue setting
-#   3. RPS — depends on final queue count
-#   4. RFS — depends on final queue count
-#   5. XPS — depends on final TX queue count
+# Two modes per interface based on hardware queue count:
+#   RSS mode (>= RSS_QUEUE_THRESHOLD HW queues):
+#     Hardware RSS distributes packets, no software RPS overhead
+#     ntuple OFF to prevent CFA table exhaustion on bnxt_en
+#   RPS mode (few HW queues):
+#     Software distributes packets across all CPUs
+#
+# Order: NIC queues → Ring buffers → RSS/RPS → RFS → XPS
 
 NUM_CPUS=$(nproc)
 FLOWS_PER_CPU={{ net_tuning_flows_per_cpu }}
 RING_BASE={{ net_tuning_ring_buffer_base }}
+MAX_QUEUES={{ net_tuning_max_queues }}
+RSS_QUEUE_THRESHOLD={{ net_tuning_rss_queue_threshold }}
 
-# Global RFS hash table: scales with CPU count
+# --- Global settings ---
+
+# RFS hash table: scales with CPU count
 RPS_SOCK_FLOW=$((NUM_CPUS * FLOWS_PER_CPU))
 sysctl -w net.core.rps_sock_flow_entries="$RPS_SOCK_FLOW" >/dev/null 2>&1 || true
-echo "net-tuning: rps_sock_flow_entries=$RPS_SOCK_FLOW (${NUM_CPUS} CPUs * ${FLOWS_PER_CPU})"
+echo "net-tuning: rps_sock_flow_entries=$RPS_SOCK_FLOW"
 
-# RPS mask: all CPUs (comma-separated 32-bit hex groups)
+# netdev_budget: scales with CPU count (64 packets per CPU, min 300, max 4096)
+BUDGET=$((NUM_CPUS * 64))
+BUDGET=$((BUDGET < 300 ? 300 : BUDGET))
+BUDGET=$((BUDGET > 4096 ? 4096 : BUDGET))
+sysctl -w net.core.netdev_budget="$BUDGET" >/dev/null 2>&1 || true
+echo "net-tuning: netdev_budget=$BUDGET"
+
+# RPS mask: all CPUs (for RPS mode interfaces)
 RPS_MASK=$(python3 -c "
 n = $NUM_CPUS
 mask = (1 << n) - 1
@@ -29,19 +42,16 @@ while mask > 0:
 print(','.join(reversed(groups)))
 ")
 
-# Find active physical network interfaces only:
-# - physical PCI NIC (bus-info starts with 0000:, verified via ethtool)
-# - must be UP
-# - skip VLANs, USB-ethernet (BMC/IPMI), virtual interfaces
+# Zero mask (disable software RPS for RSS-only mode)
+ZERO_MASK="0"
+
+# --- Find active physical PCI NICs ---
 IFACES=""
 for iface in /sys/class/net/*/; do
     iface=$(basename "$iface")
-    # Skip VLAN sub-interfaces
     case "$iface" in *.*) continue ;; esac
-    # Must be a physical PCI device (not USB, not virtual)
     bus=$(ethtool -i "$iface" 2>/dev/null | awk '/^bus-info:/{print $2}') || true
     case "$bus" in 0000:*) ;; *) continue ;; esac
-    # Must be UP
     state=$(cat "/sys/class/net/$iface/operstate" 2>/dev/null) || true
     [ "$state" != "up" ] && continue
     IFACES="$IFACES $iface"
@@ -59,11 +69,12 @@ for IFACE in $IFACES; do
     DRIVER=$(ethtool -i "$IFACE" 2>/dev/null | awk '/^driver:/{print $2}') || true
     echo "net-tuning: === $IFACE (driver=$DRIVER) ==="
 
-    # --- 1. NIC queues: maximize hardware queues (FIRST — resets interface) ---
+    # --- 1. NIC queues: optimize hardware queue count ---
     MAX_COMBINED=$(ethtool -l "$IFACE" 2>/dev/null | grep -A4 'Pre-set' | grep Combined | awk '{print $2}') || true
     CUR_COMBINED=$(ethtool -l "$IFACE" 2>/dev/null | grep -A4 'Current' | grep Combined | awk '{print $2}') || true
     if [ -n "$MAX_COMBINED" ] && [ "$MAX_COMBINED" -gt 1 ] && [ -n "$CUR_COMBINED" ]; then
         TARGET=$((MAX_COMBINED < NUM_CPUS ? MAX_COMBINED : NUM_CPUS))
+        TARGET=$((TARGET < MAX_QUEUES ? TARGET : MAX_QUEUES))
         if [ "$CUR_COMBINED" != "$TARGET" ]; then
             echo "  WARNING: NIC queue change ($CUR_COMBINED -> $TARGET) will briefly reset interface"
             ethtool -L "$IFACE" combined "$TARGET" 2>/dev/null || true
@@ -82,32 +93,70 @@ for IFACE in $IFACES; do
         ACTUAL_RX=$((RING_TARGET < MAX_RX ? RING_TARGET : MAX_RX))
         if [ "$CUR_RX" -lt "$ACTUAL_RX" ]; then
             ethtool -G "$IFACE" rx "$ACTUAL_RX" 2>/dev/null || true
-            echo "  ring RX $CUR_RX -> $ACTUAL_RX (base=$RING_BASE * cpus=$NUM_CPUS, max=$MAX_RX)"
+            echo "  ring RX $CUR_RX -> $ACTUAL_RX"
         else
-            echo "  ring RX already at $CUR_RX"
+            echo "  ring RX at $CUR_RX"
         fi
     fi
-
     CUR_TX_RING=$(ethtool -g "$IFACE" 2>/dev/null | grep -A4 'Current' | grep "^TX:" | awk '{print $2}') || true
     MAX_TX_RING=$(ethtool -g "$IFACE" 2>/dev/null | grep -A4 'Pre-set' | grep "^TX:" | awk '{print $2}') || true
     if [ -n "$MAX_TX_RING" ] && [ -n "$CUR_TX_RING" ]; then
         ACTUAL_TX=$((RING_TARGET < MAX_TX_RING ? RING_TARGET : MAX_TX_RING))
         if [ "$CUR_TX_RING" -lt "$ACTUAL_TX" ]; then
             ethtool -G "$IFACE" tx "$ACTUAL_TX" 2>/dev/null || true
-            echo "  ring TX $CUR_TX_RING -> $ACTUAL_TX (base=$RING_BASE * cpus=$NUM_CPUS, max=$MAX_TX_RING)"
+            echo "  ring TX $CUR_TX_RING -> $ACTUAL_TX"
         else
-            echo "  ring TX already at $CUR_TX_RING"
+            echo "  ring TX at $CUR_TX_RING"
         fi
     fi
 
-    # --- 3. RPS: distribute RX across all CPUs (after queue count is final) ---
-    for rxq in /sys/class/net/"$IFACE"/queues/rx-*/rps_cpus; do
-        [ -f "$rxq" ] && echo "$RPS_MASK" > "$rxq" 2>/dev/null || true
-    done
-    echo "  RPS mask=$RPS_MASK"
-
-    # --- 4. RFS: per-queue flow count = global_flows / num_rx_queues ---
+    # --- 3. Decide mode: RSS-only vs RPS (software) ---
+    # Based on NIC speed, queue count, and CPU ratio:
+    #   - Many HW queues (>=16): RSS handles distribution
+    #   - High PPS per queue (>200K): CPU bottleneck possible → RPS
+    #   - Big CPU/queue imbalance (>8:1): IRQ skew → RPS
+    #   - Otherwise: RSS sufficient, avoid RPS IPI overhead
     NUM_RXQ=$(ls -d /sys/class/net/"$IFACE"/queues/rx-* 2>/dev/null | wc -l) || true
+    SPEED_MBPS=$(ethtool "$IFACE" 2>/dev/null | grep Speed | grep -o '[0-9]*') || true
+    SPEED_MBPS=${SPEED_MBPS:-1000}
+
+    # Realistic max PPS (avg 750 byte packets)
+    MAX_PPS=$((SPEED_MBPS * 1000000 / 8 / 750))
+    PPS_PER_QUEUE=$((NUM_RXQ > 0 ? MAX_PPS / NUM_RXQ : MAX_PPS))
+
+    # Disable ntuple to prevent CFA flow table exhaustion on bnxt_en
+    CUR_NTUPLE=$(ethtool -k "$IFACE" 2>/dev/null | grep ntuple-filters | awk '{print $2}') || true
+    if [ "$CUR_NTUPLE" = "on" ]; then
+        ethtool -K "$IFACE" ntuple off 2>/dev/null || true
+        echo "  ntuple off (prevents CFA table exhaustion)"
+    fi
+
+    RPS_MODE="off"
+    if [ "$NUM_RXQ" -ge "$RSS_QUEUE_THRESHOLD" ]; then
+        echo "  MODE: RSS ($NUM_RXQ HW queues >= threshold $RSS_QUEUE_THRESHOLD)"
+    elif [ "$PPS_PER_QUEUE" -gt 200000 ]; then
+        RPS_MODE="on"
+        echo "  MODE: RPS (${PPS_PER_QUEUE} max pps/queue > 200K, ${SPEED_MBPS}Mbps/${NUM_RXQ}q)"
+    elif [ "$NUM_RXQ" -gt 1 ] && [ $((NUM_CPUS / NUM_RXQ)) -gt 8 ]; then
+        RPS_MODE="on"
+        echo "  MODE: RPS (CPU/queue ratio $((NUM_CPUS / NUM_RXQ)):1 > 8:1, ${NUM_RXQ}q/${NUM_CPUS}cpu)"
+    else
+        echo "  MODE: RSS (${PPS_PER_QUEUE} pps/queue, ratio $((NUM_CPUS / (NUM_RXQ > 0 ? NUM_RXQ : 1))):1)"
+    fi
+
+    if [ "$RPS_MODE" = "on" ]; then
+        for rxq in /sys/class/net/"$IFACE"/queues/rx-*/rps_cpus; do
+            [ -f "$rxq" ] && echo "$RPS_MASK" > "$rxq" 2>/dev/null || true
+        done
+        echo "  rps_cpus=$RPS_MASK"
+    else
+        for rxq in /sys/class/net/"$IFACE"/queues/rx-*/rps_cpus; do
+            [ -f "$rxq" ] && echo "$ZERO_MASK" > "$rxq" 2>/dev/null || true
+        done
+        echo "  rps_cpus=0 (no software overhead)"
+    fi
+
+    # --- 4. RFS: per-queue flow count (needed for both aRFS and software RFS) ---
     if [ "$NUM_RXQ" -gt 0 ]; then
         FLOW_CNT=$((RPS_SOCK_FLOW / NUM_RXQ))
         for rxq in /sys/class/net/"$IFACE"/queues/rx-*/rps_flow_cnt; do
@@ -117,13 +166,10 @@ for IFACE in $IFACES; do
     fi
 
     # --- 5. XPS: distribute TX queues across CPUs ---
-    # Few TX queues (<= NUM_CPUS/2): group CPUs per queue for full coverage
-    # Many TX queues (> NUM_CPUS/2): 1:1 mapping, less lock contention
     TX_QUEUES=$(ls -d /sys/class/net/"$IFACE"/queues/tx-* 2>/dev/null | wc -l) || true
     if [ "$TX_QUEUES" -gt 0 ]; then
         IDX=0
         if [ "$TX_QUEUES" -gt $(( NUM_CPUS / 2 )) ]; then
-            # 1:1 round-robin
             for txq in /sys/class/net/"$IFACE"/queues/tx-*/xps_cpus; do
                 if [ -f "$txq" ]; then
                     XPS_MASK=$(python3 -c "
@@ -139,9 +185,8 @@ print(','.join(reversed(groups)))
                     IDX=$(( IDX + 1 ))
                 fi
             done
-            echo "  XPS 1:1 ($TX_QUEUES TX queues >= $(( NUM_CPUS / 2 )) threshold)"
+            echo "  XPS 1:1 ($TX_QUEUES queues)"
         else
-            # Groups of CPUs per TX queue
             CPUS_PER_TXQ=$(( (NUM_CPUS + TX_QUEUES - 1) / TX_QUEUES ))
             for txq in /sys/class/net/"$IFACE"/queues/tx-*/xps_cpus; do
                 if [ -f "$txq" ]; then
@@ -161,7 +206,7 @@ print(','.join(reversed(groups)) if groups else '0')
                     IDX=$(( IDX + 1 ))
                 fi
             done
-            echo "  XPS groups ($TX_QUEUES TX queues, $CPUS_PER_TXQ CPUs each)"
+            echo "  XPS groups ($TX_QUEUES queues, $CPUS_PER_TXQ CPUs each)"
         fi
     fi
 done
